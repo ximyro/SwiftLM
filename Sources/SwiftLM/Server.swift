@@ -43,7 +43,7 @@ private struct HubDownloader: Downloader, Sendable {
     }
 }
 
-private struct TransformersTokenizerLoader: TokenizerLoader, Sendable {
+struct TransformersTokenizerLoader: TokenizerLoader, Sendable {
     /// Carried purely so template diagnostics can name the offending checkpoint; the
     /// on-disk directory is a snapshot hash and means nothing to the person reading it.
     let modelId: String
@@ -53,7 +53,17 @@ private struct TransformersTokenizerLoader: TokenizerLoader, Sendable {
         let unigramRemapped = Self.remappingUnigramTokenizerClassIfNeeded(in: directory, modelId: modelId)
         let effectiveDirectory = remappingBPECompatibleTokenizerClassIfNeeded(in: unigramRemapped, modelId: modelId)
         let t = try await AutoTokenizer.from(modelFolder: effectiveDirectory)
-        return TransformersTokenizerBridge(t, modelId: modelId)
+        let template = try? String(
+            contentsOf: directory.appendingPathComponent("chat_template.jinja"), encoding: .utf8)
+        let inklingTemplate = template.flatMap { source in
+            source.contains("<|content_invoke_tool_json|>")
+                ? source
+                    .replacingOccurrences(
+                        of: #"tojson(sort_keys=true, separators=(",", ":"))"#, with: "tojson")
+                    .replacingOccurrences(of: #"tojson(separators=(",", ":"))"#, with: "tojson")
+                : nil
+        }
+        return TransformersTokenizerBridge(t, modelId: modelId, inklingTemplate: inklingTemplate)
     }
 
     /// swift-transformers' `TokenizerModel.from(...)` picks a concrete tokenizer
@@ -215,11 +225,16 @@ struct MalformedChatTemplate: Error, CustomStringConvertible {
 
 private struct TransformersTokenizerBridge: MLXLMCommon.Tokenizer, Sendable {
     let upstream: any Tokenizers.Tokenizer
+    let inklingTemplate: String?
     /// Only used to name the model in template diagnostics.
     let modelId: String
-    init(_ upstream: any Tokenizers.Tokenizer, modelId: String = "this model") {
+    init(
+        _ upstream: any Tokenizers.Tokenizer, modelId: String = "this model",
+        inklingTemplate: String? = nil
+    ) {
         self.upstream = upstream
         self.modelId = modelId
+        self.inklingTemplate = inklingTemplate
     }
     func encode(text: String, addSpecialTokens: Bool) -> [Int] {
         upstream.encode(text: text, addSpecialTokens: addSpecialTokens)
@@ -243,10 +258,17 @@ private struct TransformersTokenizerBridge: MLXLMCommon.Tokenizer, Sendable {
             // in a tool spec aborted the whole render with a misleading "Optional<Any>"
             // conversion error that was then mislabeled as a broken template. Strip nulls
             // (and unwrap nested optionals) before handing anything to the template engine.
+            let messages = messages.map { $0.mapValuesDeep(sanitizeForJinja) }
+            let tools = tools?.map { $0.mapValuesDeep(sanitizeForJinja) }
+            let context = additionalContext.map { $0.mapValuesDeep(sanitizeForJinja) }
+            if let inklingTemplate {
+                return try upstream.applyChatTemplate(
+                    messages: messages, chatTemplate: .literal(inklingTemplate),
+                    addGenerationPrompt: true, truncation: false, maxLength: nil,
+                    tools: tools, additionalContext: context)
+            }
             return try upstream.applyChatTemplate(
-                messages: messages.map { $0.mapValuesDeep(sanitizeForJinja) },
-                tools: tools?.map { $0.mapValuesDeep(sanitizeForJinja) },
-                additionalContext: additionalContext.map { $0.mapValuesDeep(sanitizeForJinja) })
+                messages: messages, tools: tools, additionalContext: context)
         } catch Tokenizers.TokenizerError.missingChatTemplate {
             throw MLXLMCommon.TokenizerError.missingChatTemplate
         } catch {
@@ -2748,7 +2770,9 @@ func handleChatCompletion(
 
     // The Jinja template evaluates `not enable_thinking | default(false)`. If we pass nil instead of
     // true, it evaluates to false and still breaks. We MUST explicitly pass the boolean.
-    let templateContext = chatReq.templateContext(enableThinking: enableThinking)
+    let templateContext = chatReq.templateContext(
+        enableThinking: enableThinking, toolCallFormat: toolCallFormat)
+    enableThinking = templateContext["enable_thinking"] as? Bool ?? enableThinking
     let userInput = UserInput(chat: chatMessages, tools: toolSpecs, additionalContext: templateContext)
     print("[Server Debug] Created UserInput with \(userInput.images.count) images and \(userInput.audios.count) audio inputs.")
     let lmInput = try await container.prepare(input: userInput)
@@ -2763,12 +2787,20 @@ func handleChatCompletion(
     let promptTokens = lmInput.text.tokens.asArray(Int.self)
 
     // ── Reasoning budget: per-request `thinking_budget` wins over `--thinking-budget` ──
+    let inklingThinkingOff = toolCallFormat == .inkling && !enableThinking
+    let generationTokenizer = await container.tokenizer
+    let toolSuppressionToken = inklingToolTokenToSuppress(
+        toolCallFormat, toolsAreOffered: toolSpecs?.isEmpty == false,
+        tokenID: generationTokenizer.convertTokenToId)
     let budgetComponents: GenerationComponents?
     do {
         budgetComponents = try thinkingBudgetComponents(
-            budget: chatReq.thinkingBudget ?? config.thinkingBudget, enableThinking: enableThinking,
+            budget: inklingThinkingOff ? 0 : chatReq.thinkingBudget ?? config.thinkingBudget,
+            enableThinking: enableThinking || inklingThinkingOff,
             reasoning: await container.configuration.reasoningConfig,
-            tokenizer: await container.tokenizer, parameters: params)
+            tokenizer: generationTokenizer, parameters: params)
+    } catch ThinkingBudgetError.insufficientGenerationTokenLimit where inklingThinkingOff {
+        budgetComponents = nil
     } catch let error as ThinkingBudgetError {
         print("srv  slot_reject: id 0 | thinking budget: \(error.errorDescription ?? "invalid")")
         slot.release()
@@ -2777,8 +2809,20 @@ func handleChatCompletion(
             status: .badRequest, headers: jsonHeaders(),
             body: .init(byteBuffer: ByteBuffer(string: thinkingBudgetErrorBody(error))))
     }
-    let genComponents = budgetComponents ?? GenerationComponents()
-    if budgetComponents != nil, draftModelRef != nil || config.mtp || dflashModel != nil {
+    let components = budgetComponents ?? GenerationComponents()
+    let genComponents: GenerationComponents
+    if let toolSuppressionToken {
+        genComponents = components.appendingLogitProcessor {
+            SuppressTokensProcessor(tokenIds: [toolSuppressionToken])!
+        }
+    } else {
+        genComponents = components
+    }
+    // These speculative paths do not apply request-specific logit processors.
+    let draftModelRef = toolSuppressionToken == nil ? draftModelRef : nil
+    let dflashModel = toolSuppressionToken == nil ? dflashModel : nil
+    let useMTP = toolSuppressionToken == nil && config.mtp
+    if budgetComponents != nil, draftModelRef != nil || useMTP || dflashModel != nil {
         print("[SwiftLM] Warning: the thinking budget is not applied with speculative, MTP or DFlash decoding.")
     }
 
@@ -2873,7 +2917,7 @@ func handleChatCompletion(
     if config.pinSystemPrompt,
        hasLeadingSystemPrompt,
        draftModelRef == nil,
-       !config.mtp,
+       !useMTP,
        !config.turboKV,
        !config.isVision,
        params.kvBits == nil,
@@ -2957,7 +3001,7 @@ func handleChatCompletion(
         // Checked on the model type rather than config.isVision so --audio
         // (OmniModelFactory) loads are covered as well.
         let isVLM = context.model is any VLMModel
-        let vlmTextCacheSafe = context.model is MLXVLM.Gemma4 && !config.mtp && mtpAssistant == nil
+        let vlmTextCacheSafe = context.model is MLXVLM.Gemma4 && !useMTP && mtpAssistant == nil
         let skipPromptCache = shouldSkipPromptCache(
             isMultimodalRequest: isMultimodalRequest, kvBitsSet: params.kvBits != nil,
             isVLM: isVLM, vlmTextCacheSafe: vlmTextCacheSafe)
@@ -2984,7 +3028,7 @@ func handleChatCompletion(
         // Without this, every agent turn re-prefills the whole conversation. Instead:
         // resume from an exact cached prefix, prefill to the turn boundary, snapshot there
         // synchronously, then generate the few tokens after it.
-        let hybridBoundary = (skipPromptCache || draftModelRef != nil || config.mtp || config.turboKV)
+        let hybridBoundary = (skipPromptCache || draftModelRef != nil || useMTP || config.turboKV)
             ? nil
             : hybridCacheBoundary(
                 promptTokens: promptTokens,
@@ -2995,7 +3039,7 @@ func handleChatCompletion(
         // synchronously at the turn boundary instead.
         let hasRotatingLayer = cache.contains { $0 is RotatingKVCache }
         let rotatingBoundary: Int? = (skipPromptCache || hybridBoundary != nil || draftModelRef != nil
-            || config.mtp || config.turboKV || !hasRotatingLayer)
+            || useMTP || config.turboKV || !hasRotatingLayer)
             ? nil
             : rotatingCacheBoundary(
                 promptTokens: promptTokens,
@@ -3012,7 +3056,7 @@ func handleChatCompletion(
         // started, so nothing is writing the cache while it is read. The saved prefix is one
         // token short of the prompt; restore replays that token anyway.
         let saveAtBoundary = !skipPromptCache && hybridBoundary == nil && rotatingBoundary == nil
-            && draftModelRef == nil && !config.mtp && !config.turboKV && !hasRotatingLayer
+            && draftModelRef == nil && !useMTP && !config.turboKV && !hasRotatingLayer
             && promptLength > 1
         func snapshotPrompt(from start: Int) async throws -> Int {
             let boundary = promptLength - 1
@@ -3057,7 +3101,7 @@ func handleChatCompletion(
             stream = try generateFromFullPrompt(
                 input: LMInput(text: sliceText(lmInput.text, from: boundary)),
                 cache: cache, parameters: params, context: context,
-                promptTokens: promptTokens, components: genComponents)
+                promptTokens: promptTokens, tools: toolSpecs, components: genComponents)
         } else if let boundary = rotatingBoundary {
             var start = await promptCache.restore(newTokens: promptTokens, into: cache) ?? 0
             if start >= promptLength {
@@ -3082,7 +3126,7 @@ func handleChatCompletion(
             stream = try generateFromFullPrompt(
                 input: LMInput(text: sliceText(lmInput.text, from: start)),
                 cache: cache, parameters: params, context: context,
-                promptTokens: promptTokens, components: genComponents)
+                promptTokens: promptTokens, tools: toolSpecs, components: genComponents)
         } else if let draftRef = draftModelRef {
             // Speculative decoding path: draft model generates candidates, main model verifies.
             // Bypass prompt cache to avoid draft/main KV drift on partial-match restores.
@@ -3090,11 +3134,11 @@ func handleChatCompletion(
             print("[SwiftLM] Draft model type: \(type(of: draftRef.model))")
             stream = try MLXLMCommon.generate(
                 input: lmInput, cache: cache, parameters: params, context: context,
-                draftModel: draftRef.model, numDraftTokens: numDraftTokens
+                draftModel: draftRef.model, numDraftTokens: numDraftTokens, tools: toolSpecs
             )
         } else if !skipPromptCache,
                   let cachedCount = await promptCache.restore(
-                    newTokens: promptTokens, into: cache, allowPinned: !config.mtp)
+                    newTokens: promptTokens, into: cache, allowPinned: !useMTP)
         {
             // Cache hit: KV state is pre-populated up to cachedCount tokens.
             // Only compute the remaining (new) tokens.
@@ -3108,29 +3152,30 @@ func handleChatCompletion(
             }
             startIndex = try await snapshotPrompt(from: startIndex)
             let trimmedInput = LMInput(text: sliceText(lmInput.text, from: startIndex))
-            if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
+            if useMTP, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
                 stream = try generateFromFullPrompt(
                     input: trimmedInput, cache: cache, parameters: params, context: mtpCtx,
-                    promptTokens: promptTokens, numMTPTokens: config.numMtpTokens
+                    promptTokens: promptTokens, tools: toolSpecs, numMTPTokens: config.numMtpTokens
                 )
             } else {
                 stream = try generateFromFullPrompt(
                     input: trimmedInput, cache: cache, parameters: params, context: context,
-                    promptTokens: promptTokens, components: genComponents
+                    promptTokens: promptTokens, tools: toolSpecs, components: genComponents
                 )
             }
         } else {
             // Cache miss: process the full prompt.
-            if config.mtp, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
+            if useMTP, let mtpCtx = mtpContext(main: context, assistant: mtpAssistant) {
                 stream = try MLXLMCommon.generateMTP(
-                    input: lmInput, cache: cache, parameters: params, context: mtpCtx, numMTPTokens: config.numMtpTokens
+                    input: lmInput, cache: cache, parameters: params, context: mtpCtx,
+                    numMTPTokens: config.numMtpTokens, tools: toolSpecs
                 )
             } else {
                 let start = try await snapshotPrompt(from: 0)
                 stream = try generateFromFullPrompt(
                     input: start == 0 ? lmInput : LMInput(text: sliceText(lmInput.text, from: start)),
                     cache: cache, parameters: params, context: context,
-                    promptTokens: promptTokens, components: genComponents
+                    promptTokens: promptTokens, tools: toolSpecs, components: genComponents
                 )
             }
         }
@@ -5000,6 +5045,15 @@ func promptTooLongBody(promptTokens: Int, limit: Int?) -> String? {
     return "{\"error\":{\"message\":\"This model's maximum context length is \(limit) tokens. However, your messages resulted in \(promptTokens) tokens.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}"
 }
 
+func inklingToolTokenToSuppress(
+    _ format: ToolCallFormat?, toolsAreOffered: Bool, tokenID: (String) -> Int?
+) -> Int? {
+    guard format == .inkling, !toolsAreOffered,
+          let id = tokenID("<|content_invoke_tool_json|>"), id >= 0
+    else { return nil }
+    return id
+}
+
 /// Components that cap reasoning at `budget` tokens, or nil when no cap applies (no budget,
 /// thinking off, or a model that declares no reasoning protocol). Throws `ThinkingBudgetError`
 /// for a budget the request cannot honour, e.g. a `max_tokens` too small for the budget plus
@@ -5716,10 +5770,19 @@ struct ChatCompletionRequest: Decodable {
     /// Enables `QuantizedKVCache` instead of `KVCacheSimple`.  Separate from `--turbo-kv`.
     let kvBits: Int?
 
-    func templateContext(enableThinking: Bool) -> [String: any Sendable] {
+    func templateContext(
+        enableThinking: Bool, toolCallFormat: ToolCallFormat? = nil
+    ) -> [String: any Sendable] {
         var context = chatTemplateContext(kwargs: chatTemplateKwargs, enableThinking: enableThinking)
         if let reasoningEffort {
             context["reasoning_effort"] = reasoningEffort
+        }
+        if toolCallFormat == .inkling,
+           !enableThinking || (context["reasoning_effort"] as? String)?
+               .trimmingCharacters(in: .whitespacesAndNewlines) == "none"
+        {
+            context["enable_thinking"] = false
+            context["reasoning_effort"] = "none"
         }
         return context
     }

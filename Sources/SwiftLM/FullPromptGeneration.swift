@@ -5,6 +5,7 @@ func fullPromptGenerationStream(
     promptTokens: [Int],
     configuration: ModelConfiguration,
     tokenizer: any Tokenizer,
+    tools: [[String: any Sendable]]? = nil,
     toolCallPolicy: ToolCallPolicy = .init()
 ) -> AsyncStream<Generation> {
     let primedInside =
@@ -15,13 +16,13 @@ func fullPromptGenerationStream(
     return MLXLMCommon.generateTask(
         promptTokenCount: promptTokens.count,
         modelConfiguration: configuration, tokenizer: tokenizer, iterator: iterator,
-        toolCallPolicy: toolCallPolicy, reasoningPrimedInside: primedInside
+        tools: tools, toolCallPolicy: toolCallPolicy, reasoningPrimedInside: primedInside
     ).0
 }
 
 func generateFromFullPrompt(
     input: LMInput, cache: [KVCache], parameters: GenerateParameters,
-    context: ModelContext, promptTokens: [Int],
+    context: ModelContext, promptTokens: [Int], tools: [[String: any Sendable]]?,
     components: GenerationComponents = .init(), numMTPTokens: Int? = nil
 ) throws -> AsyncStream<Generation> {
     let iterator: any TokenIteratorProtocol
@@ -37,5 +38,5 @@ func generateFromFullPrompt(
     return fullPromptGenerationStream(
         iterator: iterator, promptTokens: promptTokens,
         configuration: context.configuration, tokenizer: context.tokenizer,
-        toolCallPolicy: parameters.toolCallPolicy)
+        tools: tools, toolCallPolicy: parameters.toolCallPolicy)
 }

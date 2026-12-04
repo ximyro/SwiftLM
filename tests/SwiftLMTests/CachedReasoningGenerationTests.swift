@@ -1,3 +1,5 @@
+import Foundation
+import MLX
 import MLXLMCommon
 import XCTest
 
@@ -63,5 +65,34 @@ final class CachedReasoningGenerationTests: XCTestCase {
         }
         XCTAssertEqual(thought, "private")
         XCTAssertEqual(answer, "answer")
+    }
+
+    func testFullPromptGenerationPassesDeclaredToolsToInklingDecoder() async throws {
+        guard let path = ProcessInfo.processInfo.environment["SWIFTLM_INKLING2_CHECKPOINT"] else {
+            throw XCTSkip("Set SWIFTLM_INKLING2_CHECKPOINT to the local oQ model directory.")
+        }
+        let tokenizer = try await TransformersTokenizerLoader().load(
+            from: URL(fileURLWithPath: path, isDirectory: true))
+        var configuration = ModelConfiguration(id: "inkling-test")
+        configuration.toolCallFormat = .inkling
+        let generated =
+            #"<|message_model|>multiply<|content_invoke_tool_json|>{"name":"multiply","args":{"a":23,"b":17}}<|end_message|>"#
+        let generatedTokens = tokenizer.encode(text: generated, addSpecialTokens: false)
+        let prompt = tokenizer.encode(text: "<|message_user|><|content_text|>Multiply.<|end_message|>")
+        let tools: [[String: any Sendable]] = [
+            ["type": "function", "function": ["name": "multiply"]],
+        ]
+        let calls = await Device.withDefaultDevice(.cpu) {
+            let stream = fullPromptGenerationStream(
+                iterator: Iterator(tokens: generatedTokens), promptTokens: prompt,
+                configuration: configuration, tokenizer: tokenizer, tools: tools)
+            var calls: [ToolCall] = []
+            for await event in stream {
+                if case .toolCall(let call) = event { calls.append(call) }
+            }
+            return calls
+        }
+        XCTAssertEqual(calls.map(\.function.name), ["multiply"])
+        XCTAssertEqual(calls.first?.function.arguments, ["a": .int(23), "b": .int(17)])
     }
 }

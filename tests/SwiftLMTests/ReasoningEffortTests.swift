@@ -1,4 +1,5 @@
 import Foundation
+import MLXLMCommon
 import XCTest
 @testable import SwiftLM
 
@@ -40,6 +41,18 @@ final class ReasoningEffortTests: XCTestCase {
     func testKwargEffortSurvivesWhenTopLevelEffortIsAbsent() throws {
         let request = try decode(#"{"messages":[],"chat_template_kwargs":{"reasoning_effort":"high"}}"#)
         XCTAssertEqual(request.templateContext(enableThinking: true)["reasoning_effort"] as? String, "high")
+    }
+
+    func testInklingZeroEffortDisablesThinkingForTemplateAndResponse() throws {
+        let none = try decode(#"{"messages":[],"reasoning_effort":"none"}"#)
+        let disabled = try decode(#"{"messages":[],"reasoning_effort":"medium"}"#)
+        for context in [
+            none.templateContext(enableThinking: true, toolCallFormat: .inkling),
+            disabled.templateContext(enableThinking: false, toolCallFormat: .inkling),
+        ] {
+            XCTAssertEqual(context["enable_thinking"] as? Bool, false)
+            XCTAssertEqual(context["reasoning_effort"] as? String, "none")
+        }
     }
 
     func testNonStringEffortIsAClientError() throws {
